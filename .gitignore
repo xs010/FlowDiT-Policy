@@ -7,3 +7,4 @@ deploy/*.onnx
 deploy/*.engine
 *.log
 .DS_Store
+.ipynb_checkpoints/
