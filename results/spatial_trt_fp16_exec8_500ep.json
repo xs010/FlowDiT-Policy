@@ -1,0 +1,119 @@
+{
+  "suite_name": "libero_spatial",
+  "backend": "TensorRT-10.3.0-FP16-NonDefaultStream",
+  "temporal_ensemble": false,
+  "exec_horizon": 8,
+  "num_episodes_per_task": 50,
+  "total_rollouts": 500,
+  "avg_success_rate": 91.4,
+  "closed_loop_latency": {
+    "mean_ms": 2.6642133492555415,
+    "std_ms": 0.4760402645045995,
+    "p50_ms": 2.502754330635071,
+    "p95_ms": 3.498895466327667,
+    "p99_ms": 4.125688672065734,
+    "num_calls": 7707,
+    "single_step_hz": 375.3,
+    "effective_hz": 3002.8
+  },
+  "micro_benchmark": {
+    "pytorch_fp32": {
+      "mean_ms": 28.23203255732854,
+      "std_ms": 1.614440038029167,
+      "p50_ms": 27.672935277223587,
+      "p95_ms": 30.439382791519165,
+      "p99_ms": 31.739082634449,
+      "num_calls": 300
+    },
+    "pytorch_bf16": {
+      "mean_ms": 33.79067540168762,
+      "std_ms": 1.206106761254676,
+      "p50_ms": 33.29029306769371,
+      "p95_ms": 36.254846677184105,
+      "p99_ms": 36.647180393338196,
+      "num_calls": 300
+    },
+    "tensorrt_fp16": {
+      "mean_ms": 1.63591668009758,
+      "std_ms": 0.041961609019596155,
+      "p50_ms": 1.611132174730301,
+      "p95_ms": 1.7022483050823212,
+      "p99_ms": 1.7128609120845795,
+      "num_calls": 300
+    },
+    "mean_err": 0.0004318566352594644,
+    "max_err": 0.0024904608726501465
+  },
+  "per_task": [
+    {
+      "task_id": 0,
+      "language": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 1,
+      "language": "pick up the black bowl next to the ramekin and place it on the plate",
+      "successes": 43,
+      "num_episodes": 50,
+      "success_rate": 86.0
+    },
+    {
+      "task_id": 2,
+      "language": "pick up the black bowl from table center and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 3,
+      "language": "pick up the black bowl on the cookie box and place it on the plate",
+      "successes": 46,
+      "num_episodes": 50,
+      "success_rate": 92.0
+    },
+    {
+      "task_id": 4,
+      "language": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
+      "successes": 47,
+      "num_episodes": 50,
+      "success_rate": 94.0
+    },
+    {
+      "task_id": 5,
+      "language": "pick up the black bowl on the ramekin and place it on the plate",
+      "successes": 37,
+      "num_episodes": 50,
+      "success_rate": 74.0
+    },
+    {
+      "task_id": 6,
+      "language": "pick up the black bowl next to the cookie box and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 7,
+      "language": "pick up the black bowl on the stove and place it on the plate",
+      "successes": 48,
+      "num_episodes": 50,
+      "success_rate": 96.0
+    },
+    {
+      "task_id": 8,
+      "language": "pick up the black bowl next to the plate and place it on the plate",
+      "successes": 43,
+      "num_episodes": 50,
+      "success_rate": 86.0
+    },
+    {
+      "task_id": 9,
+      "language": "pick up the black bowl on the wooden cabinet and place it on the plate",
+      "successes": 43,
+      "num_episodes": 50,
+      "success_rate": 86.0
+    }
+  ]
+}

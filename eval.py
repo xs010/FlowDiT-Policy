@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import argparse
 from collections import deque
@@ -49,6 +50,18 @@ def unnormalize_action(action_norm: np.ndarray, stats: dict) -> np.ndarray:
     return np.clip(action, -1.0, 1.0)
 
 
+def summarize_latency(latencies_ms: list[float], warmup: int = 10) -> dict:
+    arr = np.array(latencies_ms[warmup:] if len(latencies_ms) > warmup else latencies_ms, dtype=np.float64)
+    return {
+        "mean_ms": float(np.mean(arr)),
+        "std_ms": float(np.std(arr)),
+        "p50_ms": float(np.percentile(arr, 50)),
+        "p95_ms": float(np.percentile(arr, 95)),
+        "p99_ms": float(np.percentile(arr, 99)),
+        "num_calls": int(len(arr)),
+    }
+
+
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", type=str, required=True)
@@ -63,6 +76,7 @@ def parse_args():
     parser.add_argument("--obs_noise_std", type=float, default=0.0)
     parser.add_argument("--save_video", action="store_true")
     parser.add_argument("--video_dir", type=str, default="videos/eval_out")
+    parser.add_argument("--save_json", type=str, default="")
     return parser.parse_args()
 
 
@@ -102,9 +116,9 @@ def main():
     if args.save_video:
         os.makedirs(args.video_dir, exist_ok=True)
 
-    print(f"\n[Eval] 架构: {policy_type} | 采样器: {sampler_name} | ExecHorizon: {args.exec_horizon} | TemporalEnsemble: {args.temporal_ensemble} | Noise: {args.obs_noise_std}")
+    print(f"\n[Eval] 套件: {suite_name} | 架构: {policy_type} | 采样器: {sampler_name} | TE: {args.temporal_ensemble} | Episodes/Task: {args.num_episodes}")
 
-    task_success_rates = []
+    per_task_logs = []
     infer_latencies_ms = []
 
     for task_id in range(task_suite.n_tasks):
@@ -144,6 +158,7 @@ def main():
             record_this = args.save_video and (ep == 0)
             action_queue = deque()
             all_time_actions = np.zeros((args.max_steps, args.max_steps + pred_horizon, 7), dtype=np.float32)
+            populated_mask = np.zeros((args.max_steps, args.max_steps + pred_horizon), dtype=bool)
 
             ep_success = False
             for t in range(args.max_steps):
@@ -179,14 +194,14 @@ def main():
 
                     if args.temporal_ensemble:
                         all_time_actions[t, t:t + pred_horizon] = pred_chunk
+                        populated_mask[t, t:t + pred_horizon] = True
                     else:
                         for k in range(min(args.exec_horizon, pred_horizon)):
                             action_queue.append(pred_chunk[k])
 
                 if args.temporal_ensemble:
-                    actions_for_curr = all_time_actions[:t + 1, t]
-                    populated = np.all(actions_for_curr != 0, axis=1)
-                    actions_for_curr = actions_for_curr[populated]
+                    valid = populated_mask[:t + 1, t]
+                    actions_for_curr = all_time_actions[:t + 1, t][valid]
                     weights = np.exp(-args.ensemble_k * np.arange(len(actions_for_curr)))
                     weights = weights / weights.sum()
                     action = (actions_for_curr * weights[:, None]).sum(axis=0)
@@ -216,18 +231,43 @@ def main():
 
         env.close()
         sr = successes / num_eval * 100.0
-        task_success_rates.append(sr)
+        per_task_logs.append({
+            "task_id": task_id,
+            "language": task.language,
+            "successes": successes,
+            "num_episodes": num_eval,
+            "success_rate": round(sr, 2),
+        })
         print(f"  Task {task_id:02d} | SR: {sr:5.1f}% ({successes}/{num_eval}) | {task.language}")
 
-    avg_sr = np.mean(task_success_rates)
-    valid_lat = infer_latencies_ms[5:] if len(infer_latencies_ms) > 5 else infer_latencies_ms
-    avg_lat = np.mean(valid_lat)
-    eff_hz = (1000.0 / avg_lat) * (1 if args.temporal_ensemble else args.exec_horizon)
+    avg_sr = float(np.mean([x["success_rate"] for x in per_task_logs]))
+    lat_stats = summarize_latency(infer_latencies_ms)
+    single_hz = 1000.0 / lat_stats["mean_ms"]
+    eff_hz = single_hz * (1 if args.temporal_ensemble else args.exec_horizon)
 
-    print("\n" + "=" * 72)
-    print(f"[总结] 采样器: {sampler_name} | 10 任务平均成功率: {avg_sr:.1f}%")
-    print(f"[速度] 单次推理耗时: {avg_lat:.2f} ms | 等效控制频率: {eff_hz:.1f} Hz")
-    print("=" * 72)
+    print("\n" + "=" * 78)
+    print(f"[总结] 套件: {suite_name} | 采样器: {sampler_name} | TE: {args.temporal_ensemble} | 平均成功率: {avg_sr:.2f}%")
+    print(f"[延迟] Mean: {lat_stats['mean_ms']:.2f}±{lat_stats['std_ms']:.2f}ms | P50: {lat_stats['p50_ms']:.2f}ms | P95: {lat_stats['p95_ms']:.2f}ms | P99: {lat_stats['p99_ms']:.2f}ms | 单步频: {single_hz:.1f}Hz")
+    print("=" * 78)
+
+    if args.save_json:
+        os.makedirs(os.path.dirname(args.save_json) or ".", exist_ok=True)
+        out = {
+            "suite_name": suite_name,
+            "policy_type": policy_type,
+            "sampler": sampler_name,
+            "temporal_ensemble": args.temporal_ensemble,
+            "exec_horizon": args.exec_horizon,
+            "obs_noise_std": args.obs_noise_std,
+            "num_episodes_per_task": args.num_episodes,
+            "total_rollouts": sum(x["num_episodes"] for x in per_task_logs),
+            "avg_success_rate": round(avg_sr, 2),
+            "latency": {**lat_stats, "single_step_hz": round(single_hz, 1), "effective_hz": round(eff_hz, 1)},
+            "per_task": per_task_logs,
+        }
+        with open(args.save_json, "w") as f:
+            json.dump(out, f, indent=2)
+        print(f"[Log] 逐任务详细日志已保存至: {args.save_json}")
 
 
 if __name__ == "__main__":

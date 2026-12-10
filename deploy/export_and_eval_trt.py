@@ -1,5 +1,6 @@
 import os
 import sys
+import json
 import time
 import argparse
 from collections import deque
@@ -13,7 +14,7 @@ from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 from models.encoders import FrozenCLIPTextEncoder
 from models.flow_policy import FlowMatchingDiTPolicy
-from eval import extract_obs, unnormalize_action
+from eval import extract_obs, unnormalize_action, summarize_latency
 
 
 class FlowPolicyExportWrapper(nn.Module):
@@ -67,7 +68,7 @@ def build_trt_engine(onnx_path: str, engine_path: str, fp16: bool = True):
 
 
 class TRTPolicyRunner:
-    """零 pycuda 依赖的 TensorRT 10 高性能推理封装（直接复用 PyTorch CUDA 显存指针）"""
+    """零 pycuda 依赖 + 非默认独立 CUDA Stream 的 TensorRT 10 高性能推理封装"""
     def __init__(self, engine_path: str, device: str = "cuda"):
         self.device = torch.device(device)
         self.logger = trt.Logger(trt.Logger.WARNING)
@@ -75,7 +76,8 @@ class TRTPolicyRunner:
         with open(engine_path, "rb") as f:
             self.engine = self.runtime.deserialize_cuda_engine(f.read())
         self.context = self.engine.create_execution_context()
-        self.stream = torch.cuda.current_stream(self.device)
+        # 使用非默认 CUDA Stream，消除 TensorRT default stream 同步警告与隐式开销
+        self.stream = torch.cuda.Stream(device=self.device)
 
         self.input_specs = []
         self.output_names = []
@@ -98,71 +100,79 @@ class TRTPolicyRunner:
                 self.outputs[name] = torch.empty(shape, dtype=dtype, device=self.device)
 
     def __call__(self, inputs: dict) -> torch.Tensor:
+        # 严格等待调用方所在流完成输入张量准备，杜绝跨流竞态
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
         keep_alive = []
-        for name, dtype in self.input_specs:
-            t = inputs[name].to(device=self.device, dtype=dtype).contiguous()
-            keep_alive.append(t)
-            self.context.set_tensor_address(name, int(t.data_ptr()))
-        for name in self.output_names:
-            self.context.set_tensor_address(name, int(self.outputs[name].data_ptr()))
-        self.context.execute_async_v3(stream_handle=int(self.stream.cuda_stream))
+        with torch.cuda.stream(self.stream):
+            for name, dtype in self.input_specs:
+                t = inputs[name].to(device=self.device, dtype=dtype, non_blocking=True).contiguous()
+                keep_alive.append(t)
+                self.context.set_tensor_address(name, int(t.data_ptr()))
+            for name in self.output_names:
+                self.context.set_tensor_address(name, int(self.outputs[name].data_ptr()))
+            self.context.execute_async_v3(stream_handle=int(self.stream.cuda_stream))
         self.stream.synchronize()
         return self.outputs[self.output_names[0]]
 
 
-def benchmark_backends(wrapper_fp32, trt_runner, dummy_fp32, n_warmup=30, n_runs=200):
-    print("\n" + "=" * 78)
-    print("[Benchmark] 推理后端速度与数值精度对比 (Batch=1, 200次实测均值)")
-    print("=" * 78)
+def benchmark_backends(wrapper_fp32, trt_runner, dummy_fp32, n_warmup=50, n_runs=300):
+    print("\n" + "=" * 86)
+    print(f"[Benchmark] 推理后端速度与精度对比 (Batch=1, {n_runs}次独立测速，含 P50/P95/P99)")
+    print("=" * 86)
     a, w, p, l, z = dummy_fp32
     inputs_dict = {"agentview": a, "eye_in_hand": w, "proprio": p, "lang_emb": l, "init_noise": z}
 
+    def _measure(fn):
+        for _ in range(n_warmup):
+            out = fn()
+        times = []
+        for _ in range(n_runs):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            out = fn()
+            torch.cuda.synchronize()
+            times.append((time.perf_counter() - t0) * 1000.0)
+        return out, summarize_latency(times, warmup=0)
+
     with torch.no_grad():
-        for _ in range(n_warmup):
-            ref_out = wrapper_fp32(a, w, p, l, z)
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(n_runs):
-            ref_out = wrapper_fp32(a, w, p, l, z)
-        torch.cuda.synchronize()
-        pt_fp32_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
-
+        ref_out, s_fp32 = _measure(lambda: wrapper_fp32(a, w, p, l, z))
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        for _ in range(n_warmup):
-            _ = wrapper_fp32(a, w, p, l, z)
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(n_runs):
-            _ = wrapper_fp32(a, w, p, l, z)
-        torch.cuda.synchronize()
-        pt_bf16_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
-
-    for _ in range(n_warmup):
-        trt_out = trt_runner(inputs_dict)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(n_runs):
-        trt_out = trt_runner(inputs_dict)
-    torch.cuda.synchronize()
-    trt_fp16_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
+        _, s_bf16 = _measure(lambda: wrapper_fp32(a, w, p, l, z))
+    trt_out, s_trt = _measure(lambda: trt_runner(inputs_dict))
 
     max_err = (ref_out - trt_out.float()).abs().max().item()
     mean_err = (ref_out - trt_out.float()).abs().mean().item()
 
-    print(f"  PyTorch FP32  | 延迟: {pt_fp32_ms:6.2f} ms | 单步频: {1000/pt_fp32_ms:6.1f} Hz | 加速比: 1.00x")
-    print(f"  PyTorch BF16  | 延迟: {pt_bf16_ms:6.2f} ms | 单步频: {1000/pt_bf16_ms:6.1f} Hz | 加速比: {pt_fp32_ms/pt_bf16_ms:4.2f}x")
-    print(f"  TensorRT FP16 | 延迟: {trt_fp16_ms:6.2f} ms | 单步频: {1000/trt_fp16_ms:6.1f} Hz | 加速比: {pt_fp32_ms/trt_fp16_ms:4.2f}x | MeanErr: {mean_err:.5f} (Max: {max_err:.5f})")
-    print("=" * 78)
+    for name, st in [("PyTorch FP32 ", s_fp32), ("PyTorch BF16 ", s_bf16), ("TensorRT FP16", s_trt)]:
+        spd = s_fp32["mean_ms"] / st["mean_ms"]
+        print(f"  {name} | Mean: {st['mean_ms']:5.2f}±{st['std_ms']:4.2f}ms | P50: {st['p50_ms']:5.2f} | P95: {st['p95_ms']:5.2f} | P99: {st['p99_ms']:5.2f}ms | {1000/st['mean_ms']:6.1f}Hz | {spd:5.2f}x")
+    print(f"  TensorRT FP16 数值误差 vs FP32 -> MeanErr: {mean_err:.5f} | MaxErr: {max_err:.5f}")
+    print("=" * 86)
+    return {"pytorch_fp32": s_fp32, "pytorch_bf16": s_bf16, "tensorrt_fp16": s_trt, "mean_err": mean_err, "max_err": max_err}
 
 
 @torch.no_grad()
-def eval_trt_closed_loop(trt_runner, stats, obs_horizon, pred_horizon, num_episodes=10, exec_horizon=8, max_steps=220):
-    print(f"\n[TRT 闭环仿真验收] 正在用 TensorRT FP16 引擎运行 LIBERO-Spatial ({num_episodes}回合/任务)...")
+def eval_trt_closed_loop(
+    trt_runner,
+    stats,
+    obs_horizon,
+    pred_horizon,
+    suite_name="libero_spatial",
+    num_episodes=50,
+    exec_horizon=8,
+    max_steps=220,
+    temporal_ensemble=False,
+    ensemble_k=0.01,
+    save_json="",
+    bench_summary=None,
+):
+    mode_str = "Temporal Ensembling (每步重规划)" if temporal_ensemble else f"Receding Horizon (Exec={exec_horizon})"
+    print(f"\n[TRT 闭环仿真验收] 套件: {suite_name} | 模式: {mode_str} | {num_episodes}回合/任务 (总计 {num_episodes*10} 回合)...")
     device = torch.device("cuda")
     text_encoder = FrozenCLIPTextEncoder()
-    task_suite = benchmark.get_benchmark_dict()["libero_spatial"]()
+    task_suite = benchmark.get_benchmark_dict()[suite_name]()
 
-    task_srs = []
+    per_task_logs = []
     latencies = []
 
     for task_id in range(task_suite.n_tasks):
@@ -195,9 +205,13 @@ def eval_trt_closed_loop(trt_runner, stats, obs_horizon, pred_horizon, num_episo
                 proprio_q.append(p_t)
 
             action_queue = deque()
+            all_time_actions = np.zeros((max_steps, max_steps + pred_horizon, 7), dtype=np.float32)
+            populated_mask = np.zeros((max_steps, max_steps + pred_horizon), dtype=bool)
             ep_success = False
+
             for t in range(max_steps):
-                if len(action_queue) == 0:
+                need_predict = temporal_ensemble or (len(action_queue) == 0)
+                if need_predict:
                     inputs_dict = {
                         "agentview": torch.stack(list(agent_q), dim=0).unsqueeze(0).to(device),
                         "eye_in_hand": torch.stack(list(wrist_q), dim=0).unsqueeze(0).to(device),
@@ -210,10 +224,22 @@ def eval_trt_closed_loop(trt_runner, stats, obs_horizon, pred_horizon, num_episo
                     latencies.append((time.perf_counter() - t0) * 1000.0)
 
                     pred_chunk = unnormalize_action(pred_chunk[0].float().cpu().numpy(), stats)
-                    for k in range(min(exec_horizon, pred_horizon)):
-                        action_queue.append(pred_chunk[k])
+                    if temporal_ensemble:
+                        all_time_actions[t, t:t + pred_horizon] = pred_chunk
+                        populated_mask[t, t:t + pred_horizon] = True
+                    else:
+                        for k in range(min(exec_horizon, pred_horizon)):
+                            action_queue.append(pred_chunk[k])
 
-                action = action_queue.popleft()
+                if temporal_ensemble:
+                    valid = populated_mask[:t + 1, t]
+                    actions_for_curr = all_time_actions[:t + 1, t][valid]
+                    weights = np.exp(-ensemble_k * np.arange(len(actions_for_curr)))
+                    weights = weights / weights.sum()
+                    action = (actions_for_curr * weights[:, None]).sum(axis=0)
+                else:
+                    action = action_queue.popleft()
+
                 obs, _, done, _ = env.step(action.tolist())
                 if done or env.check_success():
                     ep_success = True
@@ -229,22 +255,56 @@ def eval_trt_closed_loop(trt_runner, stats, obs_horizon, pred_horizon, num_episo
 
         env.close()
         sr = successes / num_eval * 100.0
-        task_srs.append(sr)
-        print(f"  Task {task_id:02d} | TRT-FP16 SR: {sr:5.1f}% ({successes}/{num_eval}) | {task.language}")
+        per_task_logs.append({
+            "task_id": task_id,
+            "language": task.language,
+            "successes": successes,
+            "num_episodes": num_eval,
+            "success_rate": round(sr, 2),
+        })
+        print(f"  Task {task_id:02d} | TRT-FP16 SR: {sr:5.1f}% ({successes:2d}/{num_eval}) | {task.language}")
 
-    avg_sr = np.mean(task_srs)
-    avg_lat = np.mean(latencies[10:])
-    print("\n" + "=" * 78)
-    print(f"[TRT-FP16 闭环总结] 10 任务平均成功率: {avg_sr:.1f}%")
-    print(f"[TRT-FP16 实测速度] 单次端到端耗时: {avg_lat:.2f} ms | 单步频: {1000/avg_lat:.1f} Hz | 等效控制频: {1000/avg_lat*exec_horizon:.1f} Hz")
-    print("=" * 78)
+    avg_sr = float(np.mean([x["success_rate"] for x in per_task_logs]))
+    lat_stats = summarize_latency(latencies, warmup=20)
+    single_hz = 1000.0 / lat_stats["mean_ms"]
+    eff_hz = single_hz * (1 if temporal_ensemble else exec_horizon)
+
+    print("\n" + "=" * 86)
+    print(f"[TRT-FP16 全量闭环总结] 套件: {suite_name} | 模式: {mode_str} | 总回合: {sum(x['num_episodes'] for x in per_task_logs)}")
+    print(f"[TRT-FP16 准确率]       10 任务平均成功率: {avg_sr:.2f}%")
+    print(f"[TRT-FP16 实测延迟]     Mean: {lat_stats['mean_ms']:.2f}±{lat_stats['std_ms']:.2f}ms | P50: {lat_stats['p50_ms']:.2f}ms | P95: {lat_stats['p95_ms']:.2f}ms | P99: {lat_stats['p99_ms']:.2f}ms | 单步频: {single_hz:.1f}Hz")
+    print("=" * 86)
+
+    if save_json:
+        os.makedirs(os.path.dirname(save_json) or ".", exist_ok=True)
+        out = {
+            "suite_name": suite_name,
+            "backend": f"TensorRT-{trt.__version__}-FP16-NonDefaultStream",
+            "temporal_ensemble": temporal_ensemble,
+            "exec_horizon": exec_horizon,
+            "num_episodes_per_task": num_episodes,
+            "total_rollouts": sum(x["num_episodes"] for x in per_task_logs),
+            "avg_success_rate": round(avg_sr, 2),
+            "closed_loop_latency": {**lat_stats, "single_step_hz": round(single_hz, 1), "effective_hz": round(eff_hz, 1)},
+            "micro_benchmark": bench_summary,
+            "per_task": per_task_logs,
+        }
+        with open(save_json, "w") as f:
+            json.dump(out, f, indent=2)
+        print(f"[Log] 逐任务全量日志已保存至: {save_json}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt", type=str, default="checkpoints/flow_dit_pi0/latest.pt")
     parser.add_argument("--num_steps", type=int, default=5)
-    parser.add_argument("--num_episodes", type=int, default=10)
+    parser.add_argument("--num_episodes", type=int, default=50)
+    parser.add_argument("--max_steps", type=int, default=220)
+    parser.add_argument("--exec_horizon", type=int, default=8)
+    parser.add_argument("--temporal_ensemble", action="store_true")
+    parser.add_argument("--rebuild", action="store_true", help="强制重新导出ONNX与编译引擎")
+    parser.add_argument("--skip_bench", action="store_true")
+    parser.add_argument("--save_json", type=str, default="")
     args = parser.parse_args()
 
     device = torch.device("cuda")
@@ -252,6 +312,7 @@ def main():
     train_args = ckpt["args"]
     obs_horizon = train_args["obs_horizon"]
     pred_horizon = train_args["pred_horizon"]
+    suite_name = train_args.get("suite_name", "libero_spatial")
 
     policy = FlowMatchingDiTPolicy(
         obs_horizon=obs_horizon,
@@ -274,23 +335,36 @@ def main():
         torch.randn(1, pred_horizon, 7, device=device),
     )
 
-    print(f"[ONNX] 正在导出端到端计算图至 {onnx_path} ...")
-    torch.onnx.export(
-        wrapper,
-        dummy_inputs,
-        onnx_path,
-        input_names=["agentview", "eye_in_hand", "proprio", "lang_emb", "init_noise"],
-        output_names=["actions"],
-        opset_version=17,
-        do_constant_folding=True,
-    )
-    print(f"[ONNX] 导出成功！文件大小: {os.path.getsize(onnx_path) / 1024**2:.1f} MB")
+    if args.rebuild or not os.path.exists(engine_path):
+        print(f"[ONNX] 正在导出端到端计算图至 {onnx_path} ...")
+        torch.onnx.export(
+            wrapper,
+            dummy_inputs,
+            onnx_path,
+            input_names=["agentview", "eye_in_hand", "proprio", "lang_emb", "init_noise"],
+            output_names=["actions"],
+            opset_version=17,
+            do_constant_folding=True,
+        )
+        build_trt_engine(onnx_path, engine_path, fp16=True)
+    else:
+        print(f"[TRT] 复用已编译引擎: {engine_path}")
 
-    build_trt_engine(onnx_path, engine_path, fp16=True)
     trt_runner = TRTPolicyRunner(engine_path)
-
-    benchmark_backends(wrapper, trt_runner, dummy_inputs)
-    eval_trt_closed_loop(trt_runner, ckpt["stats"], obs_horizon, pred_horizon, num_episodes=args.num_episodes)
+    bench_summary = None if args.skip_bench else benchmark_backends(wrapper, trt_runner, dummy_inputs)
+    eval_trt_closed_loop(
+        trt_runner,
+        ckpt["stats"],
+        obs_horizon,
+        pred_horizon,
+        suite_name=suite_name,
+        num_episodes=args.num_episodes,
+        exec_horizon=args.exec_horizon,
+        max_steps=args.max_steps,
+        temporal_ensemble=args.temporal_ensemble,
+        save_json=args.save_json,
+        bench_summary=bench_summary,
+    )
 
 
 if __name__ == "__main__":

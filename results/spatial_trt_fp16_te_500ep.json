@@ -1,0 +1,92 @@
+{
+  "suite_name": "libero_spatial",
+  "backend": "TensorRT-10.3.0-FP16-NonDefaultStream",
+  "temporal_ensemble": true,
+  "exec_horizon": 8,
+  "num_episodes_per_task": 50,
+  "total_rollouts": 500,
+  "avg_success_rate": 94.4,
+  "closed_loop_latency": {
+    "mean_ms": 2.6086914168128694,
+    "std_ms": 0.47214517173795595,
+    "p50_ms": 2.4583563208580017,
+    "p95_ms": 3.3682629466056815,
+    "p99_ms": 4.041125699877739,
+    "num_calls": 57548,
+    "single_step_hz": 383.3,
+    "effective_hz": 383.3
+  },
+  "micro_benchmark": null,
+  "per_task": [
+    {
+      "task_id": 0,
+      "language": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 1,
+      "language": "pick up the black bowl next to the ramekin and place it on the plate",
+      "successes": 47,
+      "num_episodes": 50,
+      "success_rate": 94.0
+    },
+    {
+      "task_id": 2,
+      "language": "pick up the black bowl from table center and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 3,
+      "language": "pick up the black bowl on the cookie box and place it on the plate",
+      "successes": 50,
+      "num_episodes": 50,
+      "success_rate": 100.0
+    },
+    {
+      "task_id": 4,
+      "language": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
+      "successes": 48,
+      "num_episodes": 50,
+      "success_rate": 96.0
+    },
+    {
+      "task_id": 5,
+      "language": "pick up the black bowl on the ramekin and place it on the plate",
+      "successes": 39,
+      "num_episodes": 50,
+      "success_rate": 78.0
+    },
+    {
+      "task_id": 6,
+      "language": "pick up the black bowl next to the cookie box and place it on the plate",
+      "successes": 49,
+      "num_episodes": 50,
+      "success_rate": 98.0
+    },
+    {
+      "task_id": 7,
+      "language": "pick up the black bowl on the stove and place it on the plate",
+      "successes": 49,
+      "num_episodes": 50,
+      "success_rate": 98.0
+    },
+    {
+      "task_id": 8,
+      "language": "pick up the black bowl next to the plate and place it on the plate",
+      "successes": 45,
+      "num_episodes": 50,
+      "success_rate": 90.0
+    },
+    {
+      "task_id": 9,
+      "language": "pick up the black bowl on the wooden cabinet and place it on the plate",
+      "successes": 45,
+      "num_episodes": 50,
+      "success_rate": 90.0
+    }
+  ]
+}
